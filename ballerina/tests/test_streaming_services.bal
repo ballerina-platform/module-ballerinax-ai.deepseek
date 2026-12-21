@@ -96,6 +96,19 @@ service /sse on new http:Listener(8081) {
         ]);
     }
 
+    // Records the request it received and answers with a short text stream.
+    resource function post capture/chat/completions(@http:Payload json payload)
+            returns stream<http:SseEvent, error?>|error {
+        lock {
+            capturedStreamRequest = payload.cloneReadOnly();
+        }
+        return sseEvents([
+            chatChunk(string `{"role":"assistant","content":"Captured"}`),
+            chatChunkWithFinishReason("stop"),
+            "[DONE]"
+        ]);
+    }
+
     // A finish reason outside the normalized set; DeepSeek emits this one when it runs out
     // of capacity part-way through a generation.
     resource function post unknownfinish/chat/completions() returns stream<http:SseEvent, error?>|error {
@@ -226,4 +239,13 @@ isolated function errorResponse(int statusCode, string message) returns http:Res
     response.statusCode = statusCode;
     response.setJsonPayload({'error: {message, 'type: "invalid_request_error"}});
     return response;
+}
+
+// The last request `capture/chat/completions` received.
+isolated json capturedStreamRequest = ();
+
+isolated function getCapturedStreamRequest() returns json {
+    lock {
+        return capturedStreamRequest.cloneReadOnly();
+    }
 }

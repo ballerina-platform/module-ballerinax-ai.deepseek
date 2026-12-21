@@ -370,10 +370,7 @@ function testConnectionIsReleasedWhenTheStreamEnds() returns error? {
     ] {
         RecordingEventStream recording = new (events);
         stream<http:SseEvent, error?> sse = new (recording);
-        final observe:ChatSpan span = observe:createChatSpan("deepseek-chat");
-        DeepSeekChunkIterator iterator = new (sse, span, isolated function(ai:Error? err) {
-            span.close(err);
-        });
+        DeepSeekChunkIterator iterator = new (sse, observe:createChatSpan("deepseek-chat"));
         while true {
             record {|ai:ChatMessageChunk value;|}|ai:Error? next = iterator.next();
             if next is () || next is ai:Error {
@@ -549,4 +546,82 @@ function testGenerateAsStreamSurfacesConnectionFailure() returns error? {
 
     test:assertTrue(result is ai:LlmConnectionError,
             "Expected an 'LlmConnectionError' when the model is unreachable");
+}
+
+// An event stream whose close fails, as releasing a broken connection can.
+isolated class FailingCloseEventStream {
+    private final readonly & http:SseEvent[] events;
+    private int position = 0;
+    private int closeCalls = 0;
+
+    isolated function init(http:SseEvent[] events) {
+        self.events = events.cloneReadOnly();
+    }
+
+    public isolated function next() returns record {|http:SseEvent value;|}|error? {
+        lock {
+            if self.position < self.events.length() {
+                int index = self.position;
+                self.position += 1;
+                return {value: self.events[index].clone()};
+            }
+        }
+        return ();
+    }
+
+    public isolated function close() returns error? {
+        lock {
+            self.closeCalls += 1;
+        }
+        return error("connection reset");
+    }
+
+    isolated function getCloseCalls() returns int {
+        lock {
+            return self.closeCalls;
+        }
+    }
+}
+
+// A caller that stops early and closes the stream releases the connection once and gets the close error back; the
+// stream then ends, and closing it again does nothing more.
+@test:Config
+function testClosingAStreamEarlyReleasesTheConnectionAndReportsAFailedClose() returns error? {
+    FailingCloseEventStream eventSource = new ([
+        {data: chatChunk(string `{"role":"assistant","content":"Hi"}`)},
+        {data: chatChunk(string `{"content":" there"}`)},
+        {data: chatChunkWithFinishReason("stop")},
+        {data: "[DONE]"}
+    ]);
+    DeepSeekChunkIterator iterator = new (new stream<http:SseEvent, error?>(eventSource), observe:createChatSpan("deepseek-chat"));
+    record {|ai:ChatMessageChunk value;|}|ai:Error? first = iterator.next();
+    test:assertTrue(first is record {|ai:ChatMessageChunk value;|});
+
+    ai:Error? closeErr = iterator.close();
+    test:assertTrue(closeErr is ai:LlmConnectionError, "the close error must be returned");
+    test:assertEquals(eventSource.getCloseCalls(), 1);
+    test:assertEquals(iterator.next(), ());
+    test:assertEquals(iterator.close(), ());
+    test:assertEquals(eventSource.getCloseCalls(), 1, "the connection must be released only once");
+}
+
+// The streaming request asks for a stream with the final usage chunk, and carries the tools.
+@test:Config
+function testChatAsStreamRequestBody() returns error? {
+    ModelProvider model = check streamProvider("capture");
+    ai:ChatCompletionFunctions weather = {
+        name: "getWeather",
+        description: "Gets the weather of a city",
+        parameters: {'type: "object", properties: {city: {'type: "string"}}}
+    };
+    stream<ai:ChatMessageChunk, ai:Error?> chunkStream =
+        check model->chatAsStream({role: ai:USER, content: "Weather in Colombo?"}, [weather]);
+    _ = check collectChunks(chunkStream);
+
+    json body = getCapturedStreamRequest();
+    test:assertEquals(check body.'stream, true);
+    test:assertEquals(check body.stream_options.include_usage, true);
+    json[] tools = check (check body.tools).ensureType();
+    test:assertEquals(tools.length(), 1);
+    test:assertEquals(check tools[0].'function.name, "getWeather");
 }

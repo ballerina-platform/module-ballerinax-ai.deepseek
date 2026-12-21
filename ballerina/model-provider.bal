@@ -18,6 +18,8 @@ import ballerina/ai;
 import ballerina/ai.observe;
 import ballerina/http;
 import ballerina/jballerina.java;
+import ballerina/log;
+import ballerina/observe as tracing;
 import ballerina/time;
 
 const DEFAULT_DEEPSEEK_SERVICE_URL = "https://api.deepseek.com";
@@ -113,23 +115,7 @@ public isolated client class ModelProvider {
 
         if tools.length() > 0 {
             span.addTools(tools);
-            DeepseekFunction[] deepseekFunctions = [];
-            foreach ai:ChatCompletionFunctions toolFunction in tools {
-                map<json>? parameters = toolFunction.parameters;
-                // Deepseek does not allow the NULL type when a function has no parameters,
-                // so avoid sending the schema in such cases.
-                if parameters is map<json> && parameters.'type == ai:NULL {
-                    parameters = ();
-                }
-                DeepseekFunction deepseekFunction = {
-                    name: toolFunction.name,
-                    description: toolFunction.description,
-                    parameters
-                };
-                deepseekFunctions.push(deepseekFunction);
-            }
-            DeepseekTool[] deepseekTools = deepseekFunctions.'map(self.transFormFuncToTool);
-            request.tools = deepseekTools;
+            request.tools = self.buildDeepseekTools(tools);
         }
 
         DeepSeekChatCompletionResponse|error response = self.llmClient->/chat/completions.post(request);
@@ -177,8 +163,159 @@ public isolated client class ModelProvider {
         'class: "io.ballerina.lib.ai.deepseek.Generator"
     } external;
 
+    # Sends a streaming chat request to the Deepseek model with the given messages and tools.
+    #
+    # The `timeout` of the connection configuration (60 seconds by default) also applies to a stream that stays
+    # silent, for example while a reasoning model thinks before its first token. Raise it for such a model.
+    #
+    # + messages - List of chat messages or a single user message
+    # + tools - Tool definitions to be used for the tool call
+    # + stop - Stop sequence to stop the completion
+    # + return - A stream of assistant message chunks, or an error in case of failures
+    isolated remote function chatAsStream(ai:ChatMessage[]|ai:ChatUserMessage messages,
+            ai:ChatCompletionFunctions[] tools = [], string? stop = ())
+            returns stream<ai:ChatMessageChunk, ai:Error?>|ai:Error {
+        json|ai:Error inputMessages = convertMessageToJson(messages);
+        DeepSeekChatRequestMessages[]|ai:Error deepseekPayloadMessages = self.prepareDeepseekRequestMessages(messages);
+        DeepSeekChatCompletionRequest? request = ();
+        ai:Error? failure = ();
+        if deepseekPayloadMessages is ai:Error {
+            failure = deepseekPayloadMessages;
+        } else {
+            DeepSeekChatCompletionRequest chatRequest = {
+                temperature: self.temperature,
+                messages: deepseekPayloadMessages,
+                model: self.modelType,
+                max_tokens: self.maxTokens,
+                stop,
+                'stream: true,
+                stream_options: {include_usage: true}
+            };
+            if tools.length() > 0 {
+                chatRequest.tools = self.buildDeepseekTools(tools);
+            }
+            request = chatRequest;
+        }
+        // The span stays open while the stream is read, so it is opened on a separate strand. Opened on the caller's
+        // strand, it would still be that strand's current span when this method returns, and the caller's later
+        // spans would be nested under it.
+        future<stream<ai:ChatMessageChunk, ai:Error?>|ai:Error> opened = start self.openChatStream(
+                request.cloneReadOnly(), failure, inputMessages is json ? inputMessages.cloneReadOnly() : (),
+                tools.cloneReadOnly(), stop);
+        return wait opened;
+    }
+
+    // Starts the chat span and opens the chat stream; `chatAsStream` runs it on a separate strand. A failure found
+    // while preparing the request is recorded on the span, and nothing is sent.
+    private isolated function openChatStream((DeepSeekChatCompletionRequest & readonly)? request, ai:Error? failure,
+            json & readonly inputMessages, ai:ChatCompletionFunctions[] & readonly tools, string? stop)
+            returns stream<ai:ChatMessageChunk, ai:Error?>|ai:Error {
+        observe:ChatSpan span = observe:createChatSpan(self.modelType);
+        span.addProvider("deepseek");
+        if stop is string {
+            span.addStopSequence(stop);
+        }
+        span.addTemperature(self.temperature);
+        if inputMessages !is () {
+            span.addInputMessages(inputMessages);
+        }
+        if tools.length() > 0 {
+            span.addTools(tools);
+        }
+        if failure is ai:Error {
+            closeStreamSpan(span, failure);
+            return failure;
+        }
+        if request is () {
+            ai:Error missing = error ai:Error("The streaming request could not be prepared");
+            closeStreamSpan(span, missing);
+            return missing;
+        }
+        return self.openChunkStream(request, span);
+    }
+
+    # Sends a streaming chat request to the model using the given prompt and streams
+    # back the generated answer as text fragments.
+    #
+    # Streaming produces text only: structured types have no valid intermediate state, so use
+    # `generate` for structured output. Only the answer text is streamed; on `deepseek-reasoner`
+    # the chain-of-thought that precedes the answer is dropped. Use `chatAsStream` and read
+    # `reasoning` to observe it. When the model stops before finishing its answer (its token limit or its content
+    # filter), the stream ends with an `ai:LlmInvalidGenerationError` after the text received up to that point.
+    #
+    # + prompt - The prompt to use in the chat request
+    # + return - A stream of text fragments, or an error if generation fails
+    isolated remote function generateAsStream(ai:Prompt prompt) returns stream<string, ai:Error?>|ai:Error {
+        string|ai:Error content = generateChatCreationContent(prompt);
+        // Opened on a separate strand, for the same reason as in `chatAsStream`.
+        future<stream<ai:ChatMessageChunk, ai:Error?>|ai:Error> opened = start self.openGenerateStream(content);
+        stream<ai:ChatMessageChunk, ai:Error?> chunks = check wait opened;
+        // `ai:toTextStream` ends the text with an `ai:LlmInvalidGenerationError` when the model stops at its
+        // token limit or its content filter, so a cut-off answer is not passed off as complete.
+        return ai:toTextStream(chunks);
+    }
+
+    // Starts the generate-content span and opens the stream for `content`; `generateAsStream` runs it on a separate
+    // strand.
+    private isolated function openGenerateStream(string|ai:Error content)
+            returns stream<ai:ChatMessageChunk, ai:Error?>|ai:Error {
+        observe:GenerateContentSpan span = observe:createGenerateContentSpan(self.modelType);
+        span.addProvider("deepseek");
+        span.addTemperature(self.temperature);
+        if content is ai:Error {
+            closeStreamSpan(span, content);
+            return content;
+        }
+        DeepseekChatUserMessage[] messages = [{role: ai:USER, content}];
+        span.addInputMessages(messages);
+        DeepSeekChatCompletionRequest request = {
+            temperature: self.temperature,
+            messages,
+            model: self.modelType,
+            max_tokens: self.maxTokens,
+            'stream: true,
+            stream_options: {include_usage: true}
+        };
+        return self.openChunkStream(request, span);
+    }
+
+    // Opens the SSE stream for `request`, wrapped as a chunk stream. The span is closed here if the connection
+    // fails, and by the returned stream's iterator otherwise.
+    private isolated function openChunkStream(DeepSeekChatCompletionRequest request,
+            observe:ChatSpan|observe:GenerateContentSpan span) returns stream<ai:ChatMessageChunk, ai:Error?>|ai:Error {
+        stream<http:SseEvent, error?>|ai:Error sseStream = openSseStream(self.llmClient, "/chat/completions", request);
+        if sseStream is ai:Error {
+            closeStreamSpan(span, sseStream);
+            return sseStream;
+        }
+        return new stream<ai:ChatMessageChunk, ai:Error?>(new DeepSeekChunkIterator(sseStream, span));
+    }
+
     private isolated function transFormFuncToTool(DeepseekFunction deepseekFunction) returns DeepseekTool
         => {'function: deepseekFunction};
+
+    # Converts the `ai` tool definitions into the Deepseek tool payload. Shared by `chat`
+    # and `chatAsStream` so both paths declare tools to the model in exactly the same way.
+    #
+    # + tools - The tool definitions to convert
+    # + return - The tools in the Deepseek request shape
+    private isolated function buildDeepseekTools(ai:ChatCompletionFunctions[] tools) returns DeepseekTool[] {
+        DeepseekFunction[] deepseekFunctions = [];
+        foreach ai:ChatCompletionFunctions toolFunction in tools {
+            map<json>? parameters = toolFunction.parameters;
+            // Deepseek does not allow the NULL type when a function has no parameters,
+            // so avoid sending the schema in such cases.
+            if parameters is map<json> && parameters.'type == ai:NULL {
+                parameters = ();
+            }
+            deepseekFunctions.push({
+                name: toolFunction.name,
+                description: toolFunction.description,
+                parameters
+            });
+        }
+        return deepseekFunctions.'map(self.transFormFuncToTool);
+    }
 
     # Generates a random tool ID.
     #
@@ -360,4 +497,386 @@ isolated function convertMessageToJson(ai:ChatMessage[]|ai:ChatMessage messages)
     }
     return messages !is ai:ChatUserMessage|ai:ChatSystemMessage ? messages :
         {role: messages.role, content: check getChatMessageStringContent(messages.content), name: messages.name};
+}
+
+# Sends a streaming request and opens the Server-Sent Events stream it answers with.
+#
+# The POST binds to `http:Response` because the payload has to be read as an event stream
+# rather than data-bound, and that also switches off the client's status-code error
+# mapping - so the status is checked here. Without it DeepSeek's own message for an expired
+# key, an insufficient balance, or a rate limit is discarded, and `getSseEventStream` fails
+# the content-type check instead, telling the caller only that the stream could not be
+# opened.
+#
+# + llmClient - The HTTP client for the DeepSeek API
+# + path - The endpoint path to post to
+# + request - The request payload
+# + return - The SSE event stream, or an `ai:Error` describing the failure
+isolated function openSseStream(http:Client llmClient, string path, anydata request)
+        returns stream<http:SseEvent, error?>|ai:Error {
+    http:Response|error response = llmClient->post(path, request);
+    if response is error {
+        return error ai:LlmConnectionError("Error while connecting to the model for streaming", response);
+    }
+    int statusCode = response.statusCode;
+    if statusCode < 200 || statusCode >= 300 {
+        string? detail = extractHttpErrorDetail(response);
+        string message = detail is string
+            ? string `The model rejected the streaming request with status ${statusCode}: ${detail}`
+            : string `The model rejected the streaming request with status ${statusCode}`;
+        return error ai:LlmConnectionError(message);
+    }
+    stream<http:SseEvent, error?>|error sseStream = response.getSseEventStream();
+    if sseStream is error {
+        // A successful response that is not an event stream (a gateway's HTML page, for example). Its body is
+        // read, which releases the connection as for a rejected request, and shown in the error.
+        string|error body = response.getTextPayload();
+        string message = body is string && body.trim() != ""
+            ? string `Failed to open the SSE stream from the model: ${truncateForMessage(body)}`
+            : "Failed to open the SSE stream from the model";
+        return error ai:LlmConnectionError(message, sseStream);
+    }
+    return sseStream;
+}
+
+# Tells whether a chunk reports that DeepSeek stopped generating because it ran out of capacity.
+#
+# + wireChunk - The wire chunk
+# + return - `true` when the chunk's finish reason is `insufficient_system_resource`
+isolated function hasInsufficientResourceFinish(DeepSeekChatCompletionChunk wireChunk) returns boolean =>
+    wireChunk.choices.length() > 0 && wireChunk.choices[0].finish_reason == INSUFFICIENT_SYSTEM_RESOURCE;
+
+const MAX_ERROR_DATA_LENGTH = 200;
+
+# Shortens event data for use inside an error message.
+#
+# + data - The event data
+# + return - The data, trimmed and capped at `MAX_ERROR_DATA_LENGTH` characters
+isolated function truncateForMessage(string data) returns string {
+    string trimmed = data.trim();
+    if trimmed.length() <= MAX_ERROR_DATA_LENGTH {
+        return trimmed;
+    }
+    return trimmed.substring(0, MAX_ERROR_DATA_LENGTH) + "...";
+}
+
+# Pulls the human-readable detail out of a non-2xx streaming response, which carries the
+# usual DeepSeek `{"error": {"message": ...}}` body rather than an event stream. Reading it
+# also drains the payload, so the connection is released back to the pool.
+#
+# + response - The non-2xx response
+# + return - The failure detail, or `()` when the body carries none
+isolated function extractHttpErrorDetail(http:Response response) returns string? {
+    // The body is read exactly once, as text, and parsed from that string. Reading it as JSON first and falling
+    // back to `getTextPayload` does not work: the first accessor consumes the entity's data source, so once a
+    // non-JSON body (an HTML page from a gateway in front of the model) has failed to parse, the text fallback
+    // errors too and the detail is lost.
+    string|error text = response.getTextPayload();
+    if text is error || text.trim() == "" {
+        return ();
+    }
+    json|error payload = text.fromJsonString();
+    // Capped, so a gateway's error page doesn't fill the error message, logs and traces.
+    if payload is error {
+        return truncateForMessage(text);
+    }
+    string? detail = extractStreamErrorFrame(payload);
+    if detail is string {
+        return truncateForMessage(detail);
+    }
+    return truncateForMessage(payload.toJsonString());
+}
+
+# Iterator that converts DeepSeek's Server-Sent Event stream into a stream of
+# normalized `ai:ChatMessageChunk` values. Each `data:` line is parsed into the
+# DeepSeek wire chunk and mapped via `toAiChunk`, skipping events that carry nothing for
+# the caller (a role-only opening delta, for example); the terminating `[DONE]` sentinel
+# ends the stream, and blank lines are skipped. The span is closed exactly once, whether
+# the stream ended cleanly, failed, or was closed by the caller, with the response id, the
+# finish reason, token usage and, when tracing is enabled, the streamed answer.
+#
+# A frame that cannot be parsed is reported as an error rather than skipped: DeepSeek
+# emits `{"error": {...}}` mid-stream when a generation is cut short, and skipping it
+# would end the stream silently, handing the caller a truncated answer that looks
+# complete - or, if every frame is unparseable, an empty answer that looks successful.
+#
+# A stream is read by one consumer at a time, as a Ballerina stream is, so this state needs no locks.
+class DeepSeekChunkIterator {
+    private final stream<http:SseEvent, error?> sseStream;
+    private final observe:LlmSpan span;
+    // Whether the streamed answer is kept for the span. Off when tracing is disabled, so a stream doesn't hold the
+    // whole answer in memory for a span that records nothing.
+    private final boolean recordOutput;
+    private StreamedOutput output = {};
+    private boolean responseIdRecorded = false;
+    private boolean done = false;
+    // Whether the response reached its end: a finish reason or the `[DONE]` sentinel was seen. A stream that ends
+    // without either was cut short.
+    private boolean completed = false;
+    // Whether the underlying event stream was closed, so its connection is released exactly once.
+    private boolean released = false;
+    // The error that ends the stream on the next read, after the chunk that came with it was delivered.
+    private ai:Error? pendingError = ();
+
+    isolated function init(stream<http:SseEvent, error?> sseStream, observe:LlmSpan span,
+            boolean recordOutput = tracing:isTracingEnabled()) {
+        self.sseStream = sseStream;
+        self.span = span;
+        self.recordOutput = recordOutput;
+    }
+
+    public isolated function next() returns record {|ai:ChatMessageChunk value;|}|ai:Error? {
+        ai:Error? pendingError = self.pendingError;
+        if pendingError is ai:Error {
+            self.pendingError = ();
+            return self.failStream(pendingError);
+        }
+        while !self.done {
+            record {|http:SseEvent value;|}|error? event = self.sseStream.next();
+            if event is () {
+                if self.completed {
+                    return self.finish();
+                }
+                // Returning the partial answer as a normal completion would hand the caller a truncated answer
+                // that looks complete.
+                return self.failStream(error ai:LlmInvalidResponseError(
+                        "Model stream ended before the response was complete"));
+            }
+            if event is error {
+                // The reason is in the message, not a cause: a query expression over the stream surfaces an
+                // error's cause rather than the error itself.
+                return self.failStream(error ai:LlmConnectionError(
+                        string `Error while reading the model stream: ${event.message()}`));
+            }
+            string? data = event.value.data;
+            if data is () {
+                continue;
+            }
+            string trimmedData = data.trim();
+            if trimmedData == "" {
+                continue;
+            }
+            if trimmedData == "[DONE]" {
+                self.completed = true;
+                return self.finish();
+            }
+            json|error payload = trimmedData.fromJsonString();
+            if payload is error {
+                // Report the offending payload itself: the parser's own message says nothing about what the
+                // server sent (a gateway may answer with plain text).
+                return self.failStream(error ai:LlmInvalidResponseError(
+                        string `Invalid or malformed chunk received from the model: the event data is not valid JSON: ${
+                        truncateForMessage(trimmedData)}`));
+            }
+            string? errorMessage = extractStreamErrorFrame(payload);
+            if errorMessage is string {
+                return self.failStream(error ai:LlmError(
+                        string `Error received mid-stream from the model: ${errorMessage}`));
+            }
+            DeepSeekChatCompletionChunk|error wireChunk = payload.cloneWithType();
+            if wireChunk is error {
+                return self.failStream(error ai:LlmInvalidResponseError(
+                        string `Unexpected chunk shape received from the model: ${truncateForMessage(trimmedData)}`));
+            }
+            self.recordObservations(wireChunk);
+            ai:ChatMessageChunk? chunk = toAiChunk(wireChunk);
+            if hasInsufficientResourceFinish(wireChunk) {
+                // DeepSeek stops generating part-way when it runs out of capacity. That answer is incomplete, so
+                // returning it as a normal finish would hand the caller a truncated answer that looks complete; it
+                // ends the stream with the error core uses for an incomplete answer.
+                ai:Error insufficient = error ai:LlmInvalidGenerationError(
+                        "The model stopped before the response was complete: DeepSeek ran out of system resources " +
+                        "(finish_reason: insufficient_system_resource). Try again later.");
+                // The frame can still carry the last fragment of the answer. It is delivered first, as the earlier
+                // ones were, and the error ends the stream on the next read. `toAiChunk` maps no finish reason for
+                // it, so the chunk carries only the fragment.
+                if chunk is () {
+                    return self.failStream(insufficient);
+                }
+                self.pendingError = insufficient;
+            }
+            if chunk is ai:ChatMessageChunk {
+                if self.recordOutput {
+                    collectOutput(self.output, chunk);
+                }
+                return {value: chunk};
+            }
+        }
+        return ();
+    }
+
+    public isolated function close() returns ai:Error? {
+        // Released first, so an explicit close reports a failure to release the connection; `finish` then only
+        // closes the span, as the connection is already released. An error still due on the next read is what the
+        // span records: the answer was incomplete.
+        error? result = self.releaseConnection();
+        ai:Error? pendingError = self.pendingError;
+        self.pendingError = ();
+        self.finish(pendingError);
+        if result is error {
+            return error ai:LlmConnectionError("Error while closing the model stream", result);
+        }
+        return ();
+    }
+
+    // Reports the response id, the finish reason and token usage carried by `wireChunk` to the span.
+    // Usage arrives on the final chunk, which `stream_options.include_usage` asks for.
+    private isolated function recordObservations(DeepSeekChatCompletionChunk wireChunk) {
+        string? id = wireChunk?.id;
+        if id is string && !self.responseIdRecorded {
+            self.responseIdRecorded = true;
+            self.span.addResponseId(id);
+        }
+        DeepSeekChatChunkChoice[] choices = wireChunk.choices;
+        if choices.length() > 0 {
+            string? rawReason = choices[0].finish_reason;
+            if rawReason is string {
+                // A reason outside the normalized set (`other`, or `insufficient_system_resource`) is recorded as
+                // DeepSeek sent it, so the span shows why the response ended.
+                ai:FinishReason? finishReason = mapFinishReason(rawReason);
+                self.span.addFinishReason(finishReason is ai:FinishReason && finishReason != ai:OTHER
+                    ? finishReason : rawReason);
+                self.span.addOutputType(observe:TEXT);
+                // Any finish reason ends the response.
+                self.completed = true;
+            }
+        }
+        DeepSeekUsage? usage = wireChunk.usage;
+        if usage is DeepSeekUsage {
+            int? inputTokens = usage?.prompt_tokens;
+            if inputTokens is int {
+                self.span.addInputTokenCount(inputTokens);
+            }
+            int? outputTokens = usage?.completion_tokens;
+            if outputTokens is int {
+                self.span.addOutputTokenCount(outputTokens);
+            }
+        }
+    }
+
+    // Ends the stream, closing the span exactly once, unless it was already done. The connection is released as
+    // well: the response ends at `[DONE]`, but the connection is only returned to the pool once its body is
+    // closed, and a caller that reads to the end (or stops at an error) never calls `close()`.
+    private isolated function finish(ai:Error? err = ()) returns () {
+        if !self.done {
+            self.done = true;
+            if self.recordOutput {
+                json? outputMessage = toOutputMessage(self.output);
+                if outputMessage !is () {
+                    self.span.addOutputMessages(outputMessage);
+                }
+            }
+            closeStreamSpan(self.span, err);
+        }
+        self.releaseConnectionQuietly();
+    }
+
+    // Releases the connection when the stream is over, ignoring a failure to close: the caller has no use for it,
+    // and the stream's own outcome is what gets reported.
+    private isolated function releaseConnectionQuietly() {
+        error? result = self.releaseConnection();
+        if result is error {
+            return;
+        }
+    }
+
+    // Closes the underlying event stream, which releases its connection, once.
+    private isolated function releaseConnection() returns error? {
+        if self.released {
+            return ();
+        }
+        self.released = true;
+        return self.sseStream.close();
+    }
+
+    // Ends the stream with an error, closing the span exactly once.
+    private isolated function failStream(ai:Error err) returns ai:Error {
+        self.finish(err);
+        return err;
+    }
+}
+
+# The answer of a streamed response, collected for the span while tracing is enabled.
+type StreamedOutput record {|
+    # The text fragments, in order
+    string[] contentFragments = [];
+    # The tool calls, keyed by their index
+    map<StreamedToolCall> toolCalls = {};
+|};
+
+# A tool call assembled from streamed fragments that share an `index`.
+type StreamedToolCall record {|
+    # The index shared by the fragments
+    int index;
+    # The tool-call id, from the first fragment
+    string? id = ();
+    # The tool name, from the first fragment
+    string? name = ();
+    # The argument fragments, joined
+    string arguments = "";
+|};
+
+# Adds a delivered chunk to the answer collected for the span.
+#
+# + output - The answer collected so far, updated in place
+# + chunk - The chunk delivered to the caller
+isolated function collectOutput(StreamedOutput output, ai:ChatMessageChunk chunk) {
+    string? content = chunk?.content;
+    if content is string {
+        output.contentFragments.push(content);
+    }
+    foreach ai:ToolCallChunk fragment in chunk?.toolCalls ?: [] {
+        string key = fragment.index.toString();
+        StreamedToolCall toolCall = output.toolCalls[key] ?: {index: fragment.index};
+        toolCall.id = fragment?.id ?: toolCall.id;
+        toolCall.name = fragment?.name ?: toolCall.name;
+        toolCall.arguments += fragment?.arguments ?: "";
+        output.toolCalls[key] = toolCall;
+    }
+}
+
+# Builds the assistant message the span records from a collected answer, as the non-streaming `chat` records its
+# response.
+#
+# + output - The collected answer
+# + return - The message as JSON, or `()` when nothing was streamed
+isolated function toOutputMessage(StreamedOutput output) returns json? {
+    string content = string:'join("", ...output.contentFragments);
+    ai:FunctionCall[] toolCalls = from StreamedToolCall toolCall in output.toolCalls
+        order by toolCall.index ascending
+        let map<json>|error arguments = toolCall.arguments.trim() == "" ? {} : toolCall.arguments.fromJsonStringWithType()
+        select {name: toolCall.name ?: "", id: toolCall.id, arguments: arguments is map<json> ? arguments : ()};
+    if content.length() == 0 && toolCalls.length() == 0 {
+        return ();
+    }
+    ai:ChatAssistantMessage message = {
+        role: ai:ASSISTANT,
+        content: content.length() > 0 ? content : (),
+        toolCalls: toolCalls.length() > 0 ? toolCalls : ()
+    };
+    return message.toJson();
+}
+
+# Closes the span of a streamed response on a separate strand. Closing a span makes its parent the current span of
+# the strand that closes it, so closing it on the strand that reads the stream would nest that strand's later spans
+# under the call that opened the stream.
+#
+# `close` comes from `ai.observe:AiSpan`, which `LlmSpan` includes; an inherited method isn't callable through the
+# type from another module, so the concrete span type is used.
+#
+# + span - The span of the streamed response
+# + err - The error the stream ended with, if any
+isolated function closeStreamSpan(observe:LlmSpan span, ai:Error? err) {
+    future<()> closed;
+    if span is observe:ChatSpan {
+        closed = start span.close(err);
+    } else if span is observe:GenerateContentSpan {
+        closed = start span.close(err);
+    } else {
+        return;
+    }
+    error? result = wait closed;
+    if result is error {
+        log:printError("Failed to close the span of a streaming response", result);
+    }
 }

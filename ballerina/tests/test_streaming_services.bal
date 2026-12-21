@@ -106,6 +106,31 @@ service /sse on new http:Listener(8081) {
         ]);
     }
 
+    // Running out of capacity on the frame that also carries the last fragment of the answer.
+    resource function post unknownfinishwithcontent/chat/completions() returns stream<http:SseEvent, error?>|error {
+        return sseEvents([
+            chatChunk(string `{"role":"assistant","content":"Partial"}`),
+            string `{"id":"chat-1","choices":[{"index":0,"delta":{"content":" answer"},"finish_reason":"insufficient_system_resource"}]}`,
+            "[DONE]"
+        ]);
+    }
+
+    // An answer cut off at the token limit.
+    resource function post length/chat/completions() returns stream<http:SseEvent, error?>|error {
+        return sseEvents([
+            chatChunk(string `{"role":"assistant","content":"Cut"}`),
+            chatChunkWithFinishReason("length"),
+            "[DONE]"
+        ]);
+    }
+
+    // A successful response that is not an event stream, as a gateway may answer with.
+    resource function post notsse/chat/completions() returns http:Response {
+        http:Response response = new;
+        response.setTextPayload("<html><body>Maintenance page from the proxy</body></html>", "text/html");
+        return response;
+    }
+
     // A generation cut short part-way: content, then the error frame DeepSeek emits in place
     // of the rest of the answer.
     resource function post midstreamerror/chat/completions() returns stream<http:SseEvent, error?>|error {

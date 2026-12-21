@@ -215,7 +215,8 @@ public isolated client class ModelProvider {
     # Streaming produces text only: structured types have no valid intermediate state, so use
     # `generate` for structured output. Only the answer text is streamed; on `deepseek-reasoner`
     # the chain-of-thought that precedes the answer is dropped. Use `chatAsStream` and read
-    # `reasoning` to observe it.
+    # `reasoning` to observe it. When the model stops before finishing its answer (its token limit or its content
+    # filter), the stream ends with an `ai:LlmInvalidGenerationError` after the text received up to that point.
     #
     # + prompt - The prompt to use in the chat request
     # + return - A stream of text fragments, or an error if generation fails
@@ -248,7 +249,9 @@ public isolated client class ModelProvider {
         if chunks is ai:Error {
             return chunks;
         }
-        return new stream<string, ai:Error?>(new TextContentIterator(chunks));
+        // `ai:toTextStream` ends the text with an `ai:LlmInvalidGenerationError` when the model stops at its
+        // token limit or its content filter, so a cut-off answer is not passed off as complete.
+        return ai:toTextStream(chunks);
     }
 
     // Opens the SSE stream for `request`, wrapped as a chunk stream. The span is closed here if
@@ -505,7 +508,13 @@ isolated function openSseStream(http:Client llmClient, string path, anydata requ
     }
     stream<http:SseEvent, error?>|error sseStream = response.getSseEventStream();
     if sseStream is error {
-        return error ai:LlmConnectionError("Failed to open the SSE stream from the model", sseStream);
+        // A successful response that is not an event stream (a gateway's HTML page, for example). Its body is
+        // read, which releases the connection as for a rejected request, and shown in the error.
+        string|error body = response.getTextPayload();
+        string message = body is string && body.trim() != ""
+            ? string `Failed to open the SSE stream from the model: ${truncateForMessage(body)}`
+            : "Failed to open the SSE stream from the model";
+        return error ai:LlmConnectionError(message, sseStream);
     }
     return sseStream;
 }
@@ -515,7 +524,7 @@ isolated function openSseStream(http:Client llmClient, string path, anydata requ
 # + wireChunk - The wire chunk
 # + return - `true` when the chunk's finish reason is `insufficient_system_resource`
 isolated function hasInsufficientResourceFinish(DeepSeekChatCompletionChunk wireChunk) returns boolean =>
-    wireChunk.choices.length() > 0 && wireChunk.choices[0].finish_reason == "insufficient_system_resource";
+    wireChunk.choices.length() > 0 && wireChunk.choices[0].finish_reason == INSUFFICIENT_SYSTEM_RESOURCE;
 
 const MAX_ERROR_DATA_LENGTH = 200;
 
@@ -547,14 +556,15 @@ isolated function extractHttpErrorDetail(http:Response response) returns string?
         return ();
     }
     json|error payload = text.fromJsonString();
+    // Capped, so a gateway's error page doesn't fill the error message, logs and traces.
     if payload is error {
-        return text.trim();
+        return truncateForMessage(text);
     }
     string? detail = extractStreamErrorFrame(payload);
     if detail is string {
-        return detail;
+        return truncateForMessage(detail);
     }
-    return payload.toJsonString();
+    return truncateForMessage(payload.toJsonString());
 }
 
 # Iterator that converts DeepSeek's Server-Sent Event stream into a stream of
@@ -578,6 +588,8 @@ class DeepSeekChunkIterator {
     private boolean completed = false;
     // Whether the underlying event stream was closed, so its connection is released exactly once.
     private boolean released = false;
+    // The error that ends the stream on the next read, after the chunk that came with it was delivered.
+    private ai:Error? pendingError = ();
 
     isolated function init(stream<http:SseEvent, error?> sseStream, observe:LlmSpan span,
             isolated function (ai:Error? err) returns () closeSpan) {
@@ -587,6 +599,11 @@ class DeepSeekChunkIterator {
     }
 
     public isolated function next() returns record {|ai:ChatMessageChunk value;|}|ai:Error? {
+        ai:Error? pendingError = self.pendingError;
+        if pendingError is ai:Error {
+            self.pendingError = ();
+            return self.failStream(pendingError);
+        }
         while !self.isDone() {
             record {|http:SseEvent value;|}|error? event = self.sseStream.next();
             if event is () {
@@ -635,12 +652,22 @@ class DeepSeekChunkIterator {
                         string `Unexpected chunk shape received from the model: ${truncateForMessage(trimmedData)}`));
             }
             if hasInsufficientResourceFinish(wireChunk) {
-                // DeepSeek stops generating part-way when it runs out of capacity. That answer is incomplete, and
-                // `ai:FinishReason` has no value for it, so returning it as a normal finish would hand the caller
-                // a truncated answer that looks complete. The text streamed so far was already delivered.
-                return self.failStream(error ai:LlmConnectionError(
+                // DeepSeek stops generating part-way when it runs out of capacity. That answer is incomplete, so
+                // returning it as a normal finish would hand the caller a truncated answer that looks complete; it
+                // ends the stream with the error core uses for an incomplete answer.
+                ai:Error insufficient = error ai:LlmInvalidGenerationError(
                         "The model stopped before the response was complete: DeepSeek ran out of system resources " +
-                        "(finish_reason: insufficient_system_resource). Try again later."));
+                        "(finish_reason: insufficient_system_resource). Try again later.");
+                // The frame can still carry the last fragment of the answer. It is delivered first, as the earlier
+                // ones were, and the error ends the stream on the next read. `toAiChunk` maps no finish reason for
+                // it, so the chunk carries only the fragment.
+                self.recordObservations(wireChunk);
+                ai:ChatMessageChunk? lastChunk = toAiChunk(wireChunk);
+                if lastChunk is ai:ChatMessageChunk {
+                    self.pendingError = insufficient;
+                    return {value: lastChunk};
+                }
+                return self.failStream(insufficient);
             }
             self.recordObservations(wireChunk);
             ai:ChatMessageChunk? chunk = toAiChunk(wireChunk);
@@ -652,8 +679,10 @@ class DeepSeekChunkIterator {
     }
 
     public isolated function close() returns ai:Error? {
-        self.finish();
+        // Released first, so an explicit close reports a failure to release the connection; `finish` then only
+        // closes the span, as the connection is already released.
         error? result = self.releaseConnection();
+        self.finish();
         if result is error {
             return error ai:LlmConnectionError("Error while closing the model stream", result);
         }
@@ -665,13 +694,15 @@ class DeepSeekChunkIterator {
     private isolated function recordObservations(DeepSeekChatCompletionChunk wireChunk) {
         DeepSeekChatChunkChoice[] choices = wireChunk.choices;
         if choices.length() > 0 {
-            ai:FinishReason? finishReason = mapFinishReason(choices[0].finish_reason);
-            if finishReason is ai:FinishReason {
-                self.span.addFinishReason(finishReason);
+            string? rawReason = choices[0].finish_reason;
+            if rawReason is string {
+                // A reason outside the normalized set (`other`, or `insufficient_system_resource`) is recorded as
+                // DeepSeek sent it, so the span shows why the response ended.
+                ai:FinishReason? finishReason = mapFinishReason(rawReason);
+                self.span.addFinishReason(finishReason is ai:FinishReason && finishReason != ai:OTHER
+                    ? finishReason : rawReason);
                 self.span.addOutputType(observe:TEXT);
-            }
-            if choices[0].finish_reason is string {
-                // Any finish reason, including one outside the normalized set, ends the response.
+                // Any finish reason ends the response.
                 self.markCompleted();
             }
         }
@@ -751,33 +782,5 @@ class DeepSeekChunkIterator {
             self.done = true;
             return wasDone;
         }
-    }
-}
-
-# Projects a `ai:ChatMessageChunk` stream onto its answer text, yielding each non-empty
-# `content` fragment and skipping tool-call, reasoning and finish-only chunks. Backs
-# `generateAsStream`; closing it closes the underlying chunk stream.
-class TextContentIterator {
-    private final stream<ai:ChatMessageChunk, ai:Error?> chunks;
-
-    isolated function init(stream<ai:ChatMessageChunk, ai:Error?> chunks) {
-        self.chunks = chunks;
-    }
-
-    public isolated function next() returns record {|string value;|}|ai:Error? {
-        while true {
-            record {|ai:ChatMessageChunk value;|}|ai:Error? next = self.chunks.next();
-            if next !is record {|ai:ChatMessageChunk value;|} {
-                return next;
-            }
-            string? content = next.value.content;
-            if content is string && content.length() > 0 {
-                return {value: content};
-            }
-        }
-    }
-
-    public isolated function close() returns ai:Error? {
-        return self.chunks.close();
     }
 }

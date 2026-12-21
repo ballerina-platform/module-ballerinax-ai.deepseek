@@ -352,7 +352,10 @@ isolated function toAiChunk(DeepSeekChatCompletionChunk w) returns ai:ChatMessag
             }
             mappedToolCalls.push(toolCall);
         }
-        toolCalls = mappedToolCalls;
+        // An empty array carries nothing for the caller, so it doesn't make the chunk worth emitting.
+        if mappedToolCalls.length() > 0 {
+            toolCalls = mappedToolCalls;
+        }
     }
 
     ai:FinishReason? finishReason = mapFinishReason(c.finish_reason);
@@ -391,12 +394,12 @@ isolated function extractStreamErrorFrame(json payload) returns string? {
     return failure.toJsonString();
 }
 
-# Safely maps a DeepSeek finish reason onto the `ai:FinishReason` enum. Returns
-# `()` for absent or unrecognized values (e.g. DeepSeek's
-# `insufficient_system_resource`) rather than panicking on a cast.
+# Safely maps a DeepSeek finish reason onto the `ai:FinishReason` enum. Any other reason maps to `ai:OTHER`, so the
+# final chunk still reaches the caller; the raw value is recorded on the span. Returns `()` when absent, and for
+# DeepSeek's `insufficient_system_resource`, which the stream reports as an error instead.
 #
 # + finishReason - The finish reason from the wire chunk
-# + return - The mapped `ai:FinishReason`, or `()` when absent/unrecognized
+# + return - The mapped `ai:FinishReason`, or `()` when absent or `insufficient_system_resource`
 isolated function mapFinishReason(string? finishReason) returns ai:FinishReason? {
     match finishReason {
         "stop" => {
@@ -411,6 +414,12 @@ isolated function mapFinishReason(string? finishReason) returns ai:FinishReason?
         "content_filter" => {
             return ai:CONTENT_FILTER;
         }
+        ()|INSUFFICIENT_SYSTEM_RESOURCE => {
+            return ();
+        }
     }
-    return ();
+    return ai:OTHER;
 }
+
+# The finish reason DeepSeek reports when it runs out of capacity part-way through a generation.
+const INSUFFICIENT_SYSTEM_RESOURCE = "insufficient_system_resource";

@@ -36,6 +36,7 @@ Here's how to initialize the Model Provider:
 
 ```ballerina
 import ballerina/ai;
+import ballerina/io;
 import ballerinax/ai.deepseek;
 
 final ai:ModelProvider deepseekModel = check new deepseek:ModelProvider("deepseekApiKey");

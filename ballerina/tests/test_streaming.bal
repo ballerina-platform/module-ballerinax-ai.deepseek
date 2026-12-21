@@ -166,9 +166,9 @@ function testChatAsStreamMapsReasoningContent() returns error? {
     test:assertEquals(joinContent(chunks), "42");
 }
 
-// DeepSeek's `insufficient_system_resource` means it ran out of capacity and stopped part-way. `ai:FinishReason`
-// has no value for it, and mapping it to "no finish reason" would hand the caller an answer that looks complete,
-// so it ends the stream with an error. The text streamed before it is still delivered.
+// DeepSeek's `insufficient_system_resource` means it ran out of capacity and stopped part-way, so the answer is
+// incomplete: it ends the stream with an `ai:LlmInvalidGenerationError`, as a cut-off answer does in core. The text
+// streamed before it is still delivered.
 @test:Config
 function testChatAsStreamReportsInsufficientSystemResourceAsAnError() returns error? {
     ModelProvider model = check streamProvider("unknownfinish");
@@ -177,7 +177,7 @@ function testChatAsStreamReportsInsufficientSystemResourceAsAnError() returns er
     [string, ai:Error?] [text, failure] = drainTextAndError(chunkStream);
 
     test:assertEquals(text, "Partial");
-    test:assertTrue(failure is ai:LlmConnectionError, "Running out of capacity must not look like a normal finish");
+    test:assertTrue(failure is ai:LlmInvalidGenerationError, "Running out of capacity must not look like a normal finish");
     test:assertTrue((<ai:Error>failure).message().includes("insufficient_system_resource"),
             string `Unexpected message: ${(<ai:Error>failure).message()}`);
 }
@@ -200,7 +200,7 @@ function testGenerateAsStreamReportsInsufficientSystemResourceAsAnError() return
         fragments.push(next.value);
     }
     test:assertEquals(fragments, ["Partial"]);
-    test:assertTrue(failure is ai:LlmConnectionError, "A partial answer must be reported as incomplete");
+    test:assertTrue(failure is ai:LlmInvalidGenerationError, "A partial answer must be reported as incomplete");
 }
 
 @test:Config
@@ -212,6 +212,8 @@ function testFinishReasonMapping() {
     test:assertEquals(mapFinishReason("content_filter"), ai:CONTENT_FILTER);
     test:assertEquals(mapFinishReason("insufficient_system_resource"), ());
     test:assertEquals(mapFinishReason(()), ());
+    // A reason outside the normalized set still ends with a finish chunk.
+    test:assertEquals(mapFinishReason("eos"), ai:OTHER);
 }
 
 @test:Config
@@ -228,6 +230,52 @@ function testToAiChunkSkipsEventsWithNothingForTheCaller() {
 
     ai:ChatMessageChunk expectedFinish = {id: "c1", role: ai:ASSISTANT, finishReason: ai:STOP};
     test:assertEquals(toAiChunk({id: "c1", choices: [{index: 0, delta: {}, finish_reason: "stop"}]}), expectedFinish);
+
+    // An empty tool-call array carries nothing either.
+    test:assertEquals(toAiChunk({choices: [{index: 0, delta: {tool_calls: []}}]}), ());
+}
+
+// The frame that reports running out of capacity can also carry the last fragment of the answer. That fragment is
+// delivered before the error, as the earlier ones were.
+@test:Config
+function testInsufficientSystemResourceDeliversTheFragmentOnItsFrame() returns error? {
+    ModelProvider model = check streamProvider("unknownfinishwithcontent");
+    stream<ai:ChatMessageChunk, ai:Error?> chunkStream =
+        check model->chatAsStream({role: ai:USER, content: "Say hello"});
+    [string, ai:Error?] [text, failure] = drainTextAndError(chunkStream);
+
+    test:assertEquals(text, "Partial answer");
+    test:assertTrue(failure is ai:LlmInvalidGenerationError, "Running out of capacity must not look like a normal finish");
+    // The error ends the stream: it is reported once.
+    test:assertEquals(chunkStream.next(), ());
+}
+
+// A text stream cut off at the token limit yields the text received, then ends with an error rather than passing the
+// partial answer off as complete.
+@test:Config
+function testGenerateAsStreamReportsAnAnswerCutOffAtTheTokenLimit() returns error? {
+    ModelProvider model = check streamProvider("length");
+    stream<string, ai:Error?> textStream = check model->generateAsStream(`Say hello`);
+    string text = "";
+    error? result = from string fragment in textStream
+        do {
+            text += fragment;
+        };
+    test:assertEquals(text, "Cut");
+    test:assertTrue(result is ai:LlmInvalidGenerationError,
+            string `expected an incomplete-answer error, got ${result is error ? result.message() : "success"}`);
+}
+
+// A successful response that is not an event stream is reported with its body.
+@test:Config
+function testChatAsStreamReportsANonSseSuccessResponse() returns error? {
+    ModelProvider model = check streamProvider("notsse");
+    stream<ai:ChatMessageChunk, ai:Error?>|ai:Error result = model->chatAsStream({role: ai:USER, content: "Say hello"});
+    if result !is ai:Error {
+        test:assertFail("A response that is not an event stream must not open a stream");
+    }
+    test:assertTrue(result is ai:LlmConnectionError, result.message());
+    test:assertTrue(result.message().includes("Maintenance page from the proxy"), result.message());
 }
 
 @test:Config

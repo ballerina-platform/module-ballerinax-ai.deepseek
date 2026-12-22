@@ -19,12 +19,14 @@ import ballerina/test;
 
 const SERVICE_URL = "http://localhost:8080/llm/deepseek";
 const THINKING_SERVICE_URL = "http://localhost:8080/llm/thinking";
+const SESSION_SERVICE_URL = "http://localhost:8080/llm/session";
 const API_KEY = "not-a-real-api-key";
 const ERROR_MESSAGE = "Error occurred while attempting to parse the response from the LLM as the expected type. Retrying and/or validating the prompt could fix the response.";
 const RUNTIME_SCHEMA_NOT_SUPPORTED_ERROR_MESSAGE = "Runtime schema generation is not yet supported";
 
-final ModelProvider deepseekProvider = check new (API_KEY, DEEPSEEK_V4_PRO, SERVICE_URL, thinking = DISABLED);
-final ModelProvider deepseekThinkingProvider = check new (API_KEY, serviceUrl = THINKING_SERVICE_URL);
+final ModelProvider deepseekProvider = check new (API_KEY, DEEPSEEK_V4_PRO, SERVICE_URL);
+final ModelProvider deepseekThinkingProvider = check new (API_KEY, serviceUrl = THINKING_SERVICE_URL,
+    thinking = THINKING_ENABLED);
 
 @test:Config
 function testGenerateMethodWithBasicReturnType() returns ai:Error? {
@@ -286,13 +288,16 @@ function testGenerateMethodWithInvalidTypeInThinkingMode() {
 
 @test:Config
 function testChatWithDefaultConfigurations() returns error? {
-    ai:ChatAssistantMessage response = check deepseekThinkingProvider->chat([{role: ai:USER, content: "Hello"}], []);
+    ModelProvider provider = check new (API_KEY, serviceUrl = THINKING_SERVICE_URL);
+    ai:ChatAssistantMessage response = check provider->chat([{role: ai:USER, content: "Hello"}], []);
     string content = check response.content.ensureType();
     map<json> configurations = check content.fromJsonStringWithType();
     test:assertEquals(configurations["model"], DEEPSEEK_FLASH);
-    test:assertEquals(configurations["max_tokens"], 4096);
+    // Thinking is disabled by default, and the mode is always sent explicitly.
+    test:assertEquals(configurations["thinking"], {"type": "disabled"});
+    test:assertEquals(configurations["temperature"], 0.7d);
     string[] keys = check configurations["keys"].cloneWithType();
-    foreach string key in ["thinking", "reasoning_effort", "tool_choice", "response_format"] {
+    foreach string key in ["max_tokens", "reasoning_effort", "tool_choice", "response_format"] {
         test:assertTrue(keys.indexOf(key) is (), string `Unexpected '${key}' in the request`);
     }
 }
@@ -300,7 +305,7 @@ function testChatWithDefaultConfigurations() returns error? {
 @test:Config
 function testChatWithThinkingConfigurations() returns error? {
     ModelProvider provider = check new (API_KEY, DEEPSEEK_V4_PRO, THINKING_SERVICE_URL, 8192,
-        thinking = ENABLED, reasoningEffort = MAX);
+        thinking = THINKING_ENABLED, reasoningEffort = EFFORT_MAX);
     ai:ChatAssistantMessage response = check provider->chat([{role: ai:USER, content: "Hello"}], []);
     string content = check response.content.ensureType();
     map<json> configurations = check content.fromJsonStringWithType();
@@ -308,12 +313,14 @@ function testChatWithThinkingConfigurations() returns error? {
     test:assertEquals(configurations["max_tokens"], 8192);
     test:assertEquals(configurations["thinking"], {"type": "enabled"});
     test:assertEquals(configurations["reasoning_effort"], "max");
+    // Temperature has no effect in thinking mode, so it is not sent.
+    test:assertEquals(configurations["temperature"], ());
 }
 
 @test:Config
 function testReasoningContentRoundTripInToolCallLoop() returns error? {
     ModelProvider provider = check new (API_KEY, DEEPSEEK_FLASH, THINKING_SERVICE_URL,
-        thinking = ENABLED, reasoningEffort = HIGH);
+        thinking = THINKING_ENABLED, reasoningEffort = EFFORT_HIGH);
     map<json> cityParameter = {"type": "object", "properties": {"city": {"type": "string"}}};
     ai:ChatCompletionFunctions[] tools = [
         {name: "getWeather", description: "Get the weather of a city", parameters: cityParameter},
@@ -340,11 +347,132 @@ function testReasoningContentRoundTripInToolCallLoop() returns error? {
 
 @test:Config
 function testThinkingModeResolution() {
-    test:assertTrue(isThinkingEnabled(DEEPSEEK_FLASH, (), ()));
-    test:assertTrue(isThinkingEnabled(DEEPSEEK_V4_PRO, (), HIGH));
-    test:assertTrue(isThinkingEnabled("deepseek-reasoner", (), ()));
-    test:assertTrue(isThinkingEnabled("deepseek-chat", ENABLED, ()));
-    test:assertFalse(isThinkingEnabled("deepseek-chat", (), ()));
-    test:assertFalse(isThinkingEnabled(DEEPSEEK_FLASH, DISABLED, HIGH));
-    test:assertFalse(isThinkingEnabled(DEEPSEEK_V4_PRO, (), NONE));
+    test:assertEquals(resolveThinking(DEEPSEEK_FLASH, (), ()), THINKING_DISABLED);
+    test:assertEquals(resolveThinking(DEEPSEEK_V4_PRO, (), EFFORT_HIGH), THINKING_ENABLED);
+    test:assertEquals(resolveThinking(DEEPSEEK_V4_PRO, (), EFFORT_LOW), THINKING_ENABLED);
+    test:assertEquals(resolveThinking(DEEPSEEK_V4_PRO, (), EFFORT_NONE), THINKING_DISABLED);
+    test:assertEquals(resolveThinking("deepseek-chat", (), EFFORT_HIGH), THINKING_ENABLED);
+    test:assertEquals(resolveThinking("deepseek-chat", (), ()), THINKING_DISABLED);
+    test:assertEquals(resolveThinking("deepseek-reasoner", (), ()), THINKING_ENABLED);
+    test:assertEquals(resolveThinking("deepseek-reasoner", THINKING_DISABLED, ()), THINKING_DISABLED);
+    test:assertEquals(resolveThinking(DEEPSEEK_FLASH, THINKING_DISABLED, EFFORT_HIGH), THINKING_DISABLED);
+    test:assertEquals(resolveThinking(DEEPSEEK_FLASH, THINKING_ENABLED, EFFORT_NONE), THINKING_ENABLED);
 }
+
+@test:Config
+function testGenerateMethodWithNoneReasoningEffortUsesToolCall() returns error? {
+    // `EFFORT_NONE` disables thinking, so the `getResults` tool is forced instead of the JSON output mode.
+    // The mock service verifies the tool choice and the absence of the response format.
+    ModelProvider provider = check new (API_KEY, DEEPSEEK_V4_PRO, SERVICE_URL, reasoningEffort = EFFORT_NONE);
+    int rating = check provider->generate(`Rate this blog out of 10.
+        Title: ${blog1.title}
+        Content: ${blog1.content}`);
+    test:assertEquals(rating, 4);
+}
+
+@test:Config
+function testSameAnswerInTwoSessionsDoesNotShareReasoningContent() returns error? {
+    ModelProvider provider = check new (API_KEY, serviceUrl = SESSION_SERVICE_URL, thinking = THINKING_ENABLED);
+    string[] greetings = [SESSION_GREETING_PREFIX + "Alice", SESSION_GREETING_PREFIX + "Bob"];
+    foreach string greeting in greetings {
+        ai:ChatAssistantMessage answer = check provider->chat([{role: ai:USER, content: greeting}], []);
+        test:assertEquals(answer.content, SESSION_ANSWER);
+    }
+    foreach string greeting in greetings {
+        map<json> result = check chatFollowUp(provider, greeting, getWeatherTools());
+        test:assertEquals(result["thinking"], {"type": "enabled"});
+        test:assertEquals(result["reasoning_contents"], [getSessionReasoningContent(greeting)]);
+    }
+}
+
+@test:Config
+function testCacheMissWithToolsFallsBackToNonThinkingMode() returns error? {
+    ModelProvider provider = check new (API_KEY, serviceUrl = SESSION_SERVICE_URL, thinking = THINKING_ENABLED,
+        reasoningEffort = EFFORT_HIGH);
+    string greeting = SESSION_GREETING_PREFIX + "Carol";
+    _ = check provider->chat([{role: ai:USER, content: greeting}], []);
+
+    // A new provider instance, as after a restart or on another replica, does not know the reasoning content.
+    ModelProvider restartedProvider = check new (API_KEY, serviceUrl = SESSION_SERVICE_URL,
+        thinking = THINKING_ENABLED, reasoningEffort = EFFORT_HIGH);
+    map<json> result = check chatFollowUp(restartedProvider, greeting, getWeatherTools());
+    test:assertEquals(result["thinking"], {"type": "disabled"});
+    test:assertEquals(result["reasoning_effort"], ());
+    test:assertEquals(result["temperature"], 0.7d);
+    test:assertEquals(result["reasoning_contents"], [()]);
+
+    // Without tools, the reasoning content is not required, so thinking mode is kept.
+    result = check chatFollowUp(restartedProvider, greeting, []);
+    test:assertEquals(result["thinking"], {"type": "enabled"});
+    test:assertEquals(result["reasoning_effort"], "high");
+
+    // The original provider still sends the reasoning content back in thinking mode.
+    result = check chatFollowUp(provider, greeting, getWeatherTools());
+    test:assertEquals(result["thinking"], {"type": "enabled"});
+    test:assertEquals(result["reasoning_contents"], [getSessionReasoningContent(greeting)]);
+}
+
+@test:Config
+function testEvictedReasoningContentFallsBackToNonThinkingMode() returns error? {
+    ModelProvider provider = check new (API_KEY, serviceUrl = SESSION_SERVICE_URL, thinking = THINKING_ENABLED);
+    string firstGreeting = LARGE_REASONING_SESSION_PREFIX + "1";
+    string secondGreeting = LARGE_REASONING_SESSION_PREFIX + "2";
+    _ = check provider->chat([{role: ai:USER, content: firstGreeting}], []);
+    // The second reasoning content exceeds the size limit of the cache, so the first one is evicted.
+    _ = check provider->chat([{role: ai:USER, content: secondGreeting}], []);
+
+    map<json> result = check chatFollowUp(provider, firstGreeting, getWeatherTools());
+    test:assertEquals(result["thinking"], {"type": "disabled"});
+
+    result = check chatFollowUp(provider, secondGreeting, getWeatherTools());
+    test:assertEquals(result["thinking"], {"type": "enabled"});
+    test:assertEquals(result["reasoning_contents"], [getSessionReasoningContent(secondGreeting)]);
+}
+
+@test:Config
+function testChatReturnsErrorWhenTokenLimitIsReachedWithoutAnswer() returns error? {
+    ModelProvider provider = check new (API_KEY, serviceUrl = SESSION_SERVICE_URL, maxTokens = 100,
+        thinking = THINKING_ENABLED);
+    ai:ChatAssistantMessage|ai:Error response = provider->chat([{role: ai:USER, content: TOKEN_LIMIT_QUERY}], []);
+    if response !is ai:Error {
+        test:assertFail("Expected an error when the token limit is reached without an answer");
+    }
+    test:assertEquals(response.message(), TOKEN_LIMIT_REACHED_ERROR);
+}
+
+@test:Config
+function testGenerateMethodWithJsonOutputModeErrors() returns error? {
+    ModelProvider provider = check new (API_KEY, serviceUrl = SESSION_SERVICE_URL, thinking = THINKING_ENABLED);
+    [string, string][] cases = [
+        [BLANK_JSON_QUERY, BLANK_JSON_OUTPUT_ERROR],
+        [TRUNCATED_JSON_QUERY, TOKEN_LIMIT_REACHED_ERROR],
+        [INVALID_JSON_QUERY, INVALID_JSON_OUTPUT_ERROR]
+    ];
+    foreach [string, string] [query, expectedError] in cases {
+        int|ai:Error result = provider->generate(`${query}`);
+        if result !is ai:Error {
+            test:assertFail(string `Expected an error for: ${query}`);
+        }
+        test:assertEquals(result.message(), expectedError);
+    }
+}
+
+isolated function chatFollowUp(ModelProvider provider, string greeting, ai:ChatCompletionFunctions[] tools)
+        returns map<json>|error {
+    ai:ChatMessage[] history = [
+        {role: ai:USER, content: greeting},
+        {role: ai:ASSISTANT, content: SESSION_ANSWER},
+        {role: ai:USER, content: FOLLOW_UP_QUERY}
+    ];
+    ai:ChatAssistantMessage response = check provider->chat(history, tools);
+    string content = check response.content.ensureType();
+    return content.fromJsonStringWithType();
+}
+
+isolated function getWeatherTools() returns ai:ChatCompletionFunctions[] => [
+    {
+        name: "getWeather",
+        description: "Get the weather of a city",
+        parameters: {"type": "object", "properties": {"city": {"type": "string"}}}
+    }
+];

@@ -349,7 +349,8 @@ isolated function getExpectedPrompt(string message) returns json {
     return "INVALID";
 }
 
-isolated function getMockChatResponse(string? content, string? reasoningContent, json[]? toolCalls = ()) returns json =>
+isolated function getMockChatResponse(string? content, string? reasoningContent, json[]? toolCalls = (),
+        string? finishReason = ()) returns json =>
     {
     id: "test-id",
     choices: [
@@ -360,7 +361,7 @@ isolated function getMockChatResponse(string? content, string? reasoningContent,
                 reasoning_content: reasoningContent,
                 tool_calls: toolCalls
             },
-            finish_reason: toolCalls is () ? "stop" : "tool_calls"
+            finish_reason: finishReason ?: (toolCalls is () ? "stop" : "tool_calls")
         }
     ],
     usage: {prompt_tokens: 10, completion_tokens: 20}
@@ -391,9 +392,10 @@ isolated function getJsonOutputModeResponse(map<json> payload, json[] messages) 
 
 isolated function getToolLoopResponse(map<json> payload, json[] messages) returns json|error {
     test:assertEquals(payload["model"], DEEPSEEK_FLASH);
-    test:assertEquals(payload["max_tokens"], DEFAULT_MAX_TOKEN_COUNT);
+    test:assertEquals(payload["max_tokens"], ());
     test:assertEquals(payload["thinking"], {"type": "enabled"});
     test:assertEquals(payload["reasoning_effort"], "high");
+    test:assertFalse(payload.hasKey("temperature"), "Temperature has no effect in thinking mode");
     test:assertFalse(payload.hasKey("tool_choice"));
     json[] tools = check payload["tools"].ensureType();
     test:assertEquals(tools.length(), 2);
@@ -423,4 +425,23 @@ isolated function getToolLoopResponse(map<json> payload, json[] messages) return
     }
     test:assertEquals(reasoningContents, [TOOL_CALL_REASONING, TOOL_CALL_REASONING, WEATHER_ANSWER_REASONING]);
     return getMockChatResponse(FORECAST_ANSWER, "The user asks about tomorrow.");
+}
+
+isolated function getSessionReasoningContent(string greeting) returns string {
+    if greeting.startsWith(LARGE_REASONING_SESSION_PREFIX) {
+        // Large enough that two of them exceed the size limit of the reasoning content cache.
+        return string:padEnd(greeting, MAX_CACHED_REASONING_CONTENT_LENGTH / 2 + 1, ".");
+    }
+    return "Reasoning for: " + greeting;
+}
+
+isolated function getJsonOutputModeErrorResponse(string content) returns json {
+    if content.startsWith(BLANK_JSON_QUERY) {
+        // The JSON output mode may return blank content, even when the finish reason is `stop`.
+        return getMockChatResponse("   ", "Reasoning about the response.");
+    }
+    if content.startsWith(TRUNCATED_JSON_QUERY) {
+        return getMockChatResponse("{\"result\": ", "Reasoning about the response.", finishReason = "length");
+    }
+    return getMockChatResponse("This is not JSON", "Reasoning about the response.");
 }

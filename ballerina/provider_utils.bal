@@ -134,46 +134,65 @@ isolated function handleParseResponseError(error chatResponseError) returns erro
     return chatResponseError;
 }
 
-# Adds the thinking mode configurations to the request, when they are set.
-#
-# + request - The chat completion request
-# + thinking - Enables or disables the thinking mode
-# + reasoningEffort - The reasoning effort in thinking mode
-isolated function addThinkingConfig(DeepSeekChatCompletionRequest request, Thinking? thinking,
-        ReasoningEffort? reasoningEffort) {
-    if thinking is Thinking {
-        request.thinking = {'type: thinking};
-    }
-    if reasoningEffort is ReasoningEffort {
-        request.reasoning_effort = reasoningEffort;
-    }
-}
+const LENGTH_FINISH_REASON = "length";
+const TOKEN_LIMIT_REACHED_ERROR = "The model reached the maximum number of tokens before completing the response. " +
+    "Increase `maxTokens`, or leave it unset to use the model's default limit.";
+const BLANK_JSON_OUTPUT_ERROR = "The model returned blank content in the JSON output mode. " +
+    "Retrying the request could fix the response.";
+const INVALID_JSON_OUTPUT_ERROR = "The model returned content that is not a valid JSON object in the JSON output mode";
 
-# Checks whether a request is served in thinking mode. The `thinking` configuration takes precedence over
-# `reasoningEffort`. When neither selects the mode, only the legacy `deepseek-chat` model runs without thinking.
+# Resolves the thinking mode of the requests. The resolved mode is always sent with the requests, so that the
+# behaviour does not depend on the default mode of the model. The `thinking` configuration takes precedence over
+# `reasoningEffort`. When neither is set, thinking is disabled, except for the legacy `deepseek-reasoner` model.
 #
 # + modelType - The DeepSeek model name
 # + thinking - Enables or disables the thinking mode
 # + reasoningEffort - The reasoning effort in thinking mode
-# + return - `true` if the request is served in thinking mode, `false` otherwise
-isolated function isThinkingEnabled(DEEPSEEK_MODEL_NAMES modelType, Thinking? thinking,
-        ReasoningEffort? reasoningEffort) returns boolean {
+# + return - The thinking mode of the requests
+isolated function resolveThinking(DEEPSEEK_MODEL_NAMES modelType, Thinking? thinking,
+        ReasoningEffort? reasoningEffort) returns Thinking {
     if thinking is Thinking {
-        return thinking == ENABLED;
+        return thinking;
     }
-    if reasoningEffort == NONE {
-        return false;
+    if reasoningEffort is ReasoningEffort {
+        return reasoningEffort == EFFORT_NONE ? THINKING_DISABLED : THINKING_ENABLED;
     }
-    return modelType != "deepseek-chat";
+    return modelType == "deepseek-reasoner" ? THINKING_ENABLED : THINKING_DISABLED;
+}
+
+# Creates a chat completion request with the given configurations.
+# The temperature is sent only in non-thinking mode, since it has no effect in thinking mode.
+#
+# + modelType - The DeepSeek model name
+# + messages - The messages of the request
+# + maxTokens - The maximum number of tokens in the response, or `()` to use the model's default
+# + temperature - The temperature for controlling randomness in the model's output
+# + thinking - The thinking mode of the request
+# + reasoningEffort - The reasoning effort in thinking mode
+# + return - The chat completion request
+isolated function createChatCompletionRequest(DEEPSEEK_MODEL_NAMES modelType, DeepSeekChatRequestMessages[] messages,
+        int? maxTokens, decimal temperature, Thinking thinking, ReasoningEffort? reasoningEffort)
+        returns DeepSeekChatCompletionRequest {
+    DeepSeekChatCompletionRequest request = {model: modelType, messages, thinking: {'type: thinking}};
+    if maxTokens is int {
+        request.max_tokens = maxTokens;
+    }
+    if thinking == THINKING_DISABLED {
+        request.temperature = temperature;
+    } else if reasoningEffort is ReasoningEffort {
+        request.reasoning_effort = reasoningEffort;
+    }
+    return request;
 }
 
 isolated function getJsonOutputInstruction(map<json> schema) returns string =>
-    string `Respond only with a JSON object that conforms to the following JSON schema, without any other text.
+    string `Respond only with a valid json object that conforms to the following JSON schema, without any other text.
+For example, for a JSON schema with an integer property named "result", respond with {"result": 4}.
 JSON schema:
 ${schema.toJsonString()}`;
 
-isolated function generateLlmResponse(http:Client llmClient, int maxTokens, DEEPSEEK_MODEL_NAMES modelType,
-        decimal temperature, Thinking? thinking, ReasoningEffort? reasoningEffort, ai:Prompt prompt,
+isolated function generateLlmResponse(http:Client llmClient, int? maxTokens, DEEPSEEK_MODEL_NAMES modelType,
+        decimal temperature, Thinking thinking, ReasoningEffort? reasoningEffort, ai:Prompt prompt,
         typedesc<json> expectedResponseTypedesc) returns anydata|ai:Error {
     observe:GenerateContentSpan span = observe:createGenerateContentSpan(modelType);
     span.addProvider("deepseek");
@@ -188,16 +207,15 @@ isolated function generateLlmResponse(http:Client llmClient, int maxTokens, DEEP
         return err;
     }
 
-    DeepSeekChatCompletionRequest request = {
-        messages: [],
-        model: modelType,
-        max_tokens: maxTokens,
-        temperature
-    };
-    addThinkingConfig(request, thinking, reasoningEffort);
+    DeepSeekChatCompletionRequest request = createChatCompletionRequest(modelType, [], maxTokens, temperature,
+            thinking, reasoningEffort);
     // Thinking mode rejects named and `required` tool choices, so the JSON output mode is used instead
     // of forcing the `getResults` tool call.
-    boolean useJsonOutput = isThinkingEnabled(modelType, thinking, reasoningEffort);
+    boolean useJsonOutput = thinking == THINKING_ENABLED;
+    decimal? requestTemperature = request?.temperature;
+    if requestTemperature is decimal {
+        span.addTemperature(requestTemperature);
+    }
     DeepseekChatUserMessage userMessage = {role: ai:USER, content};
     if useJsonOutput {
         DeepseekChatSystemMessage systemMessage = {
@@ -238,7 +256,12 @@ isolated function generateLlmResponse(http:Client llmClient, int maxTokens, DEEP
     }
 
     DeepseekChatResponseMessage message = choices[0].message;
-    map<json>|ai:Error llmResult = useJsonOutput ? getJsonOutputResult(message) : getToolCallResult(message);
+    string? finishReason = choices[0].finish_reason;
+    if finishReason is string {
+        span.addFinishReason(finishReason);
+    }
+    map<json>|ai:Error llmResult = useJsonOutput ? getJsonOutputResult(message, finishReason)
+        : getToolCallResult(message, finishReason);
     if llmResult is ai:Error {
         span.close(llmResult);
         return llmResult;
@@ -267,26 +290,34 @@ isolated function generateLlmResponse(http:Client llmClient, int maxTokens, DEEP
     return result;
 }
 
-isolated function getJsonOutputResult(DeepseekChatResponseMessage message) returns map<json>|ai:Error {
+isolated function getJsonOutputResult(DeepseekChatResponseMessage message, string? finishReason)
+        returns map<json>|ai:Error {
+    // In the JSON output mode, the content may be blank even when the finish reason is `stop`.
+    // See https://api-docs.deepseek.com/guides/json_mode
     string? content = message.content;
     if content is () || content.trim() == "" {
-        return error(NO_RELEVANT_RESPONSE_FROM_THE_LLM);
+        return error ai:LlmInvalidResponseError(finishReason == LENGTH_FINISH_REASON ?
+            TOKEN_LIMIT_REACHED_ERROR : BLANK_JSON_OUTPUT_ERROR);
     }
     map<json>|error result = content.fromJsonStringWithType();
     if result is error {
-        return error(NO_RELEVANT_RESPONSE_FROM_THE_LLM, result);
+        return error ai:LlmInvalidResponseError(finishReason == LENGTH_FINISH_REASON ?
+            TOKEN_LIMIT_REACHED_ERROR : INVALID_JSON_OUTPUT_ERROR, result);
     }
     return result;
 }
 
-isolated function getToolCallResult(DeepseekChatResponseMessage message) returns map<json>|ai:Error {
+isolated function getToolCallResult(DeepseekChatResponseMessage message, string? finishReason)
+        returns map<json>|ai:Error {
     DeepseekChatResponseToolCall[]? toolCalls = message.tool_calls;
     if toolCalls is () || toolCalls.length() == 0 {
-        return error(NO_RELEVANT_RESPONSE_FROM_THE_LLM);
+        return error ai:LlmInvalidResponseError(finishReason == LENGTH_FINISH_REASON ?
+            TOKEN_LIMIT_REACHED_ERROR : NO_RELEVANT_RESPONSE_FROM_THE_LLM);
     }
     map<json>|error arguments = toolCalls[0].'function.arguments.fromJsonStringWithType();
     if arguments is error {
-        return error(NO_RELEVANT_RESPONSE_FROM_THE_LLM);
+        return error ai:LlmInvalidResponseError(finishReason == LENGTH_FINISH_REASON ?
+            TOKEN_LIMIT_REACHED_ERROR : NO_RELEVANT_RESPONSE_FROM_THE_LLM, arguments);
     }
     return arguments;
 }

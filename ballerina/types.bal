@@ -24,33 +24,38 @@ public enum DEEPSEEK_MODEL_NAMES {
     DEEPSEEK_V4_PRO = "deepseek-v4-pro",
     # # Deprecated
     # Legacy name for the non-thinking mode of DeepSeek V4 Flash, discontinued by DeepSeek on July 24, 2026.
-    # Use `DEEPSEEK_FLASH` with `thinking` set to `DISABLED` instead.
+    # Use `DEEPSEEK_FLASH` instead.
     # See https://api-docs.deepseek.com/updates
     @deprecated
     DEEPSEEK_CHAT = "deepseek-chat",
     # # Deprecated
     # Legacy name for the thinking mode of DeepSeek V4 Flash, discontinued by DeepSeek on July 24, 2026.
-    # Use `DEEPSEEK_FLASH` instead.
+    # Use `DEEPSEEK_FLASH` with `thinking` set to `THINKING_ENABLED` instead.
     # See https://api-docs.deepseek.com/updates
     @deprecated
     DEEPSEEK_REASONER = "deepseek-reasoner"
 }
 
 # Thinking mode of the DeepSeek model.
-# When not set, the model's default applies; the DeepSeek V4 models run in thinking mode by default.
 @display {label: "Thinking"}
 public enum Thinking {
-    ENABLED = "enabled",
-    DISABLED = "disabled"
+    # Enables the thinking mode
+    THINKING_ENABLED = "enabled",
+    # Disables the thinking mode
+    THINKING_DISABLED = "disabled"
 }
 
-# Reasoning effort of the DeepSeek model in thinking mode. `NONE` disables thinking mode.
+# Reasoning effort of the DeepSeek model in thinking mode.
 @display {label: "Reasoning Effort"}
 public enum ReasoningEffort {
-    NONE = "none",
-    LOW = "low",
-    HIGH = "high",
-    MAX = "max"
+    # Disables the thinking mode
+    EFFORT_NONE = "none",
+    # Low reasoning effort. Enables the thinking mode unless it is disabled with `thinking`
+    EFFORT_LOW = "low",
+    # High reasoning effort. Enables the thinking mode unless it is disabled with `thinking`
+    EFFORT_HIGH = "high",
+    # Maximum reasoning effort. Enables the thinking mode unless it is disabled with `thinking`
+    EFFORT_MAX = "max"
 }
 
 # Configurations for controlling the behaviours when communicating with a remote HTTP endpoint.
@@ -211,9 +216,9 @@ type DeepSeekResponseFormat record {|
 type DeepSeekChatCompletionRequest record {|
     DeepSeekChatRequestMessages[] messages;
     DEEPSEEK_MODEL_NAMES model;
-    int? max_tokens;
+    int max_tokens?;
     string?|string[]? stop = ();
-    decimal? temperature = 1;
+    decimal temperature?;
     DeepseekTool[]? tools = ();
     DeepSeekToolChoice tool_choice?;
     DeepSeekThinking thinking?;

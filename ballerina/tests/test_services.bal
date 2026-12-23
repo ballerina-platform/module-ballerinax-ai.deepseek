@@ -20,9 +20,13 @@ import ballerina/test;
 service /llm on new http:Listener(8080) {
     resource function post deepseek/chat/completions(
                 DeepSeekChatCompletionRequest payload) returns DeepSeekChatCompletionResponse|error {
-        test:assertEquals(payload.model, DEEPSEEK_CHAT);
-        test:assertEquals(payload.max_tokens, DEFAULT_MAX_TOKEN_COUNT);
-        test:assertEquals(payload.temperature, DEFAULT_TEMPERATURE);
+        test:assertEquals(payload.model, DEEPSEEK_V4_PRO);
+        test:assertEquals(payload?.max_tokens, ());
+        test:assertEquals(payload?.temperature, DEFAULT_TEMPERATURE);
+        test:assertEquals(payload?.thinking, {'type: THINKING_DISABLED});
+        test:assertEquals(payload?.reasoning_effort, ());
+        test:assertEquals(payload?.tool_choice, {'type: FUNCTION, 'function: {name: GET_RESULTS_TOOL}});
+        test:assertEquals(payload?.response_format, ());
         DeepSeekChatRequestMessages[] messages = payload.messages;
         DeepseekChatUserMessage message = check messages[0].ensureType();
 
@@ -45,5 +49,55 @@ service /llm on new http:Listener(8080) {
 
         test:assertEquals(parameters, getExpectedParameterSchema(content), string `Test failed for prompt:- ${content}`);
         return getTestServiceResponse(content);
+    }
+
+    resource function post thinking/chat/completions(map<json> payload) returns json|error {
+        test:assertFalse(payload.hasKey("toolChoice"), "Tool choice should be sent as `tool_choice`");
+        json[] messages = check payload["messages"].ensureType();
+        map<json> firstMessage = check messages[0].ensureType();
+        if payload.hasKey("response_format") {
+            return getJsonOutputModeResponse(payload, messages);
+        }
+        if firstMessage["content"] == WEATHER_QUERY {
+            return getToolLoopResponse(payload, messages);
+        }
+        // Echo the request configurations, so that the tests can verify them.
+        json configurations = {
+            model: payload["model"],
+            max_tokens: payload["max_tokens"],
+            thinking: payload["thinking"],
+            reasoning_effort: payload["reasoning_effort"],
+            temperature: payload["temperature"],
+            keys: payload.keys()
+        };
+        return getMockChatResponse(configurations.toJsonString(), ());
+    }
+
+    resource function post session/chat/completions(map<json> payload) returns json|error {
+        json[] messages = check payload["messages"].ensureType();
+        map<json> lastMessage = check messages[messages.length() - 1].ensureType();
+        string content = check lastMessage["content"].ensureType();
+        if payload.hasKey("response_format") {
+            return getJsonOutputModeErrorResponse(content);
+        }
+        if content == TOKEN_LIMIT_QUERY {
+            return getMockChatResponse("", "Reasoning that uses up all the tokens.", finishReason = "length");
+        }
+        if content.startsWith(SESSION_GREETING_PREFIX) {
+            // Every session gets the same answer, with a reasoning content that is specific to the session.
+            return getMockChatResponse(SESSION_ANSWER, getSessionReasoningContent(content));
+        }
+        // Echo the thinking mode and the reasoning contents sent back, so that the tests can verify them.
+        json[] reasoningContents = from json message in messages
+            let map<json> chatMessage = check message.ensureType()
+            where chatMessage["role"] == "assistant"
+            select chatMessage["reasoning_content"];
+        json result = {
+            thinking: payload["thinking"],
+            reasoning_effort: payload["reasoning_effort"],
+            temperature: payload["temperature"],
+            reasoning_contents: reasoningContents
+        };
+        return getMockChatResponse(result.toJsonString(), "Reasoning about the follow-up.");
     }
 }
